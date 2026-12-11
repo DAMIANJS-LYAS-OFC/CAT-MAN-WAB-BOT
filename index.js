@@ -1,8 +1,4 @@
 
-// ╭━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╮
-// │ ✿ ˚₊ 🐈‍⬛ CAT MAN WAB - INDEX │
-// ╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯
-
 import './config.js';
 
 import makeWASocket, {
@@ -14,146 +10,186 @@ import makeWASocket, {
 
 import handler from './handler.js';
 
+import {
+  registerSubbot,
+  removeSubbot,
+  subbots
+} from './lib/subbots.js';
+
+import {
+  registerPremium,
+  removePremium,
+  premiumBots
+} from './lib/botpremium.js';
+
 import fs from 'fs';
 import path from 'path';
 
-// Configuración del bot principal
-const SESSION_PATH = path.resolve('./sessiones/principal');
+const sessionRoot = path.resolve('./sessiones');
 
-let conn = null;
-let starting = false;
-let reconnectTimer = null;
+let mainSocket = null;
+const reconnecting = new Set();
 
-// Obtener el número del JID
 function getNumber(jid = '') {
-  return jid
-    .split('@')[0]
-    .split(':')[0]
-    .replace(/\D/g, '');
+  return jid.split('@')[0].split(':')[0].replace(/\D/g, '');
 }
 
-// Iniciar bot principal
-async function startBot() {
-  if (starting) return conn;
+async function connectBot({
+  type = 'Principal',
+  owner = '',
+  session,
+  onReady
+}) {
+  const sessionPath = path.join(sessionRoot, session);
 
-  starting = true;
+  fs.mkdirSync(sessionPath, { recursive: true });
 
-  try {
-    // Crear sesiones automáticamente
-    fs.mkdirSync(SESSION_PATH, { recursive: true });
+  const { state, saveCreds } =
+    await useMultiFileAuthState(sessionPath);
 
-    // Sistema de autenticación
-    const { state, saveCreds } =
-      await useMultiFileAuthState(SESSION_PATH);
+  const { version } = await fetchLatestBaileysVersion();
 
-    // Obtener versión de WhatsApp
-    const { version } =
-      await fetchLatestBaileysVersion();
+  const conn = makeWASocket({
+    version,
+    auth: state,
+    browser: Browsers.ubuntu('Chrome'),
+    printQRInTerminal: false,
+    markOnlineOnConnect: true,
+    syncFullHistory: false
+  });
 
-    // Crear socket principal
-    conn = makeWASocket({
-      version,
-      auth: state,
-      browser: Browsers.ubuntu('Chrome'),
-      printQRInTerminal: true,
-      markOnlineOnConnect: true,
-      syncFullHistory: false
-    });
+  conn.botConfig = {
+    tipo: type,
+    owner: String(owner || '')
+  };
 
-    // Identidad individual
-    conn.botConfig = {
-      tipo: 'Principal',
-      owner: ''
-    };
+  conn.ev.on('creds.update', saveCreds);
 
-    // Guardar credenciales
-    conn.ev.on('creds.update', saveCreds);
+  conn.ev.on('connection.update', async update => {
+    const { connection, lastDisconnect, qr } = update;
 
-    // Eventos de conexión
-    conn.ev.on('connection.update', async (update) => {
-      const { connection, lastDisconnect } = update;
-
-      if (connection === 'open') {
-        conn.botConfig.owner = getNumber(
-          conn.user?.id || ''
-        );
-
-        console.log('╭━━━━━━━━━━━━━━━━━━━━━━╮');
-        console.log('│ ✿ CAT MAN WAB ✿      │');
-        console.log('╰━━━━━━━━━━━━━━━━━━━━━━╯');
-
-        console.log('Estado: Conectado');
-        console.log('Tipo: Principal');
-        console.log('Owner:', conn.botConfig.owner);
-      }
-
-      if (connection === 'close') {
-        const statusCode =
-          lastDisconnect?.error?.output?.statusCode;
-
-        console.log('Conexión principal cerrada.');
-
-        if (statusCode === DisconnectReason.loggedOut) {
-          console.log('La sesión fue cerrada desde WhatsApp.');
-          console.log('Debes volver a vincular el bot.');
-          return;
-        }
-
-        if (reconnectTimer) {
-          clearTimeout(reconnectTimer);
-        }
-
-        console.log('Intentando reconectar...');
-
-        reconnectTimer = setTimeout(() => {
-          startBot();
-        }, global.reconnectDelayMs);
-      }
-    });
-
-    // Recibir mensajes
-    conn.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify') return;
-
-      for (const message of messages) {
-        if (!message.message) continue;
-
-        try {
-          await handler(message, conn, {
-            tipo: conn.botConfig.tipo,
-            owner: conn.botConfig.owner
-          });
-        } catch (error) {
-          console.error(
-            'Error procesando mensaje:',
-            error
-          );
-        }
-      }
-    });
-
-    return conn;
-
-  } catch (error) {
-    console.error('Error iniciando CAT MAN:', error);
-
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
+    if (qr) {
+      console.log(`[${type}] QR disponible para vincular.`);
     }
 
-    reconnectTimer = setTimeout(() => {
-      startBot();
-    }, global.reconnectDelayMs);
+    if (connection === 'open') {
+      const number = getNumber(conn.user?.id || '');
 
-  } finally {
-    starting = false;
-  }
-}
+      conn.botConfig.owner = number;
 
-// Obtener socket principal
-export function getBot() {
+      reconnecting.delete(session);
+
+      console.log(`[${type}] Conectado: ${number}`);
+
+      if (onReady) onReady(conn);
+    }
+
+    if (connection === 'close') {
+      const status =
+        lastDisconnect?.error?.output?.statusCode;
+
+      if (status === DisconnectReason.loggedOut) {
+        reconnecting.delete(session);
+        console.log(`[${type}] Sesión cerrada. Debe vincularse nuevamente.`);
+        return;
+      }
+
+      if (!reconnecting.has(session)) {
+        reconnecting.add(session);
+
+        setTimeout(async () => {
+          reconnecting.delete(session);
+
+          try {
+            const newConn = await connectBot({
+              type,
+              owner,
+              session,
+              onReady
+            });
+
+            if (type === 'Principal') mainSocket = newConn;
+          } catch (error) {
+            console.error(`[${type}] Error reconectando:`, error);
+          }
+        }, global.reconnectDelayMs);
+      }
+    }
+  });
+
+  conn.ev.on('messages.upsert', async ({ messages, type: eventType }) => {
+    if (eventType !== 'notify') return;
+
+    for (const msg of messages) {
+      if (!msg.message) continue;
+
+      try {
+        await handler(msg, conn, conn.botConfig);
+      } catch (error) {
+        console.error(`[${type}] Error en handler:`, error);
+      }
+    }
+  });
+
   return conn;
 }
 
-// Iniciar proyecto
-startBot();
+// BOT PRINCIPAL
+async function startMain() {
+  mainSocket = await connectBot({
+    type: 'Principal',
+    session: 'principal'
+  });
+
+  return mainSocket;
+}
+
+// SUBBOTS
+export async function startSubbot(owner) {
+  const number = String(owner).replace(/\D/g, '');
+
+  if (!number) throw new Error('Owner inválido');
+
+  if (subbots.has(number)) {
+    throw new Error('Este subbot ya está registrado');
+  }
+
+  const conn = await connectBot({
+    type: 'Subbot',
+    owner: number,
+    session: path.join('subbots', number)
+  });
+
+  registerSubbot(number, conn);
+
+  return conn;
+}
+
+// PREMIUM
+export async function startPremium(owner) {
+  const number = String(owner).replace(/\D/g, '');
+
+  if (!number) throw new Error('Owner inválido');
+
+  if (premiumBots.has(number)) {
+    throw new Error('Este premium ya está registrado');
+  }
+
+  const conn = await connectBot({
+    type: 'Premium',
+    owner: number,
+    session: path.join('premium', number)
+  });
+
+  registerPremium(number, conn);
+
+  return conn;
+}
+
+export function getMainBot() {
+  return mainSocket;
+}
+
+// INICIO
+console.log('Iniciando CAT MAN WAB...');
+startMain().catch(console.error);
