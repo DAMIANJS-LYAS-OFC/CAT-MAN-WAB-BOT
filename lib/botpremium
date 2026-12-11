@@ -1,67 +1,212 @@
 
-// ╭━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// │ ✿ ˚₊ BOTS - PREMIUMS  
-// ╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+import fs from "fs";
+import path from "path";
 
-import path from 'path';
+const normalizeNumber = (value) =>
+  String(value || "").replace(/[^0-9]/g, "");
 
-// Registro de bots premium activos
-export const premiumBots = new Map();
+function isAuthorizedOwner(requester) {
+  const number = normalizeNumber(requester);
 
-// Crear configuración individual
-export function createPremiumConfig(owner) {
-  return {
-    tipo: 'Premium',
-    owner: String(owner).replace(/\D/g, '')
-  };
-}
-
-// Obtener directorio de sesión
-export function getPremiumSession(owner) {
-  const number = String(owner).replace(/\D/g, '');
-
-  return path.resolve(
-    './sessiones/premium',
-    number
-  );
-}
-
-// Registrar bot premium
-export function registerPremium(owner, conn) {
-  const number = String(owner).replace(/\D/g, '');
-
-  if (!number || !conn) {
-    throw new Error('Datos del bot premium inválidos');
+  if (!number || !Array.isArray(global.owners)) {
+    return false;
   }
 
-  premiumBots.set(number, {
-    conn,
-    config: createPremiumConfig(number)
+  return global.owners.some((owner) => {
+    const ownerNumber = Array.isArray(owner)
+      ? owner[0]
+      : owner;
+
+    return normalizeNumber(ownerNumber) === number;
   });
-
-  return premiumBots.get(number);
 }
 
-// Obtener bot premium
-export function getPremium(owner) {
-  const number = String(owner).replace(/\D/g, '');
+export function createPremiumManager({
+  connectSocket,
+  disconnectSocket,
+  sessionRoot = "./sessiones"
+} = {}) {
+  if (typeof connectSocket !== "function") {
+    throw new Error("Premium: falta la función connectSocket de index.js");
+  }
 
-  return premiumBots.get(number) || null;
-}
+  const premiums = new Map();
+  const pending = new Map();
 
-// Eliminar bot premium del registro
-export function removePremium(owner) {
-  const number = String(owner).replace(/\D/g, '');
+  function get(owner) {
+    return premiums.get(normalizeNumber(owner)) || null;
+  }
 
-  return premiumBots.delete(number);
-}
+  function has(owner) {
+    const number = normalizeNumber(owner);
+    return premiums.has(number) || pending.has(number);
+  }
 
-// Obtener todos los premium activos
-export function getAllPremium() {
-  return [...premiumBots.values()];
-}
+  function count() {
+    return premiums.size;
+  }
 
-// Cantidad de premium activos
-export function getPremiumCount() {
-  return premiumBots.size;
+  function list() {
+    return [...premiums.values()].map((bot) => ({
+      owner: bot.owner,
+      type: bot.type,
+      status: bot.status,
+      sessionPath: bot.sessionPath,
+      conn: bot.conn
+    }));
+  }
+
+  async function create(owner, requestedBy) {
+    const number = normalizeNumber(owner);
+    const requester = normalizeNumber(requestedBy);
+
+    if (!isAuthorizedOwner(requester)) {
+      throw new Error("No tienes autorización para crear bots premium.");
+    }
+
+    if (!number) {
+      throw new Error("Debes proporcionar un número válido.");
+    }
+
+    if (has(number)) {
+      throw new Error("Este número ya tiene un bot premium registrado o en creación.");
+    }
+
+    const sessionPath = path.join(sessionRoot, "premium", number);
+
+    await fs.promises.mkdir(sessionPath, { recursive: true });
+
+    const task = (async () => {
+      const conn = await connectSocket({
+        type: "Premium",
+        owner: number,
+        requestedBy: requester,
+        sessionPath
+      });
+
+      if (!conn) {
+        throw new Error("No se pudo iniciar el socket premium.");
+      }
+
+      conn.botConfig = {
+        ...(conn.botConfig || {}),
+        type: "Premium",
+        owner: number,
+        sessionPath
+      };
+
+      const bot = {
+        owner: number,
+        type: "Premium",
+        requestedBy: requester,
+        sessionPath,
+        conn,
+        status: "connecting",
+        createdAt: Date.now()
+      };
+
+      premiums.set(number, bot);
+      return bot;
+    })();
+
+    pending.set(number, task);
+
+    try {
+      return await task;
+    } finally {
+      pending.delete(number);
+    }
+  }
+
+  function register(owner, conn, extra = {}) {
+    const number = normalizeNumber(owner);
+
+    if (!number || !conn) {
+      throw new Error("Se necesita un número y un socket válido.");
+    }
+
+    if (premiums.has(number)) {
+      throw new Error("Ya existe un bot premium con ese número.");
+    }
+
+    const sessionPath = extra.sessionPath ||
+      path.join(sessionRoot, "premium", number);
+
+    conn.botConfig = {
+      ...(conn.botConfig || {}),
+      type: "Premium",
+      owner: number,
+      sessionPath
+    };
+
+    const bot = {
+      owner: number,
+      type: "Premium",
+      requestedBy: extra.requestedBy || null,
+      sessionPath,
+      conn,
+      status: extra.status || "connecting",
+      createdAt: Date.now()
+    };
+
+    premiums.set(number, bot);
+    return bot;
+  }
+
+  function updateStatus(owner, status) {
+    const bot = get(owner);
+    if (!bot) return false;
+
+    bot.status = status;
+    return true;
+  }
+
+  function remove(owner) {
+    return premiums.delete(normalizeNumber(owner));
+  }
+
+  async function stop(owner) {
+    const number = normalizeNumber(owner);
+    const bot = get(number);
+
+    if (!bot) return false;
+
+    bot.status = "stopping";
+
+    try {
+      if (typeof disconnectSocket === "function") {
+        await disconnectSocket(bot.conn);
+      } else {
+        bot.conn?.ws?.close?.();
+      }
+    } finally {
+      premiums.delete(number);
+    }
+
+    return true;
+  }
+
+  async function stopAll() {
+    const results = await Promise.allSettled(
+      [...premiums.keys()].map((owner) => stop(owner))
+    );
+
+    return results;
+  }
+
+  return {
+    create,
+    register,
+    get,
+    has,
+    count,
+    list,
+    updateStatus,
+    remove,
+    stop,
+    stopAll,
+    premiums,
+    pending,
+    isAuthorizedOwner
+  };
 }
