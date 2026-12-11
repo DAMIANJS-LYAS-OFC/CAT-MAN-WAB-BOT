@@ -1,143 +1,105 @@
 
-// ╭━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╮
-// │ ✿ ˚₊ 🐈‍⬛ CAT MAN - HANDLER  │
-// ╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯
-
 import './config.js';
 
 import fs from 'fs';
 import path from 'path';
+import { createRequire } from 'module';
 
-const pluginsPath = path.resolve('./plugins');
+const require = createRequire(import.meta.url);
 
 const plugins = new Map();
+const pluginsPath = path.resolve('./plugins');
 
-let pluginsLoaded = false;
+let loading = false;
 
-// Cargar plugins
 async function loadPlugins() {
-  if (pluginsLoaded) return;
+  if (loading) return;
 
+  loading = true;
   plugins.clear();
 
-  if (!fs.existsSync(pluginsPath)) {
-    fs.mkdirSync(pluginsPath, { recursive: true });
-  }
+  try {
+    if (!fs.existsSync(pluginsPath)) {
+      fs.mkdirSync(pluginsPath, { recursive: true });
+    }
 
-  async function scan(directory) {
-    const files = fs.readdirSync(directory, {
-      withFileTypes: true
-    });
+    function scan(directory) {
+      const files = fs.readdirSync(directory, {
+        withFileTypes: true
+      });
 
-    for (const file of files) {
-      const fullPath = path.join(directory, file.name);
+      for (const file of files) {
+        const fullPath = path.join(directory, file.name);
 
-      if (file.isDirectory()) {
-        await scan(fullPath);
-        continue;
-      }
-
-      if (!file.name.endsWith('.js')) continue;
-
-      try {
-        const plugin = await import(
-          `${fullPath}?update=${fs.statSync(fullPath).mtimeMs}`
-        );
-
-        const command = plugin.command;
-
-        if (!command || typeof plugin.default !== 'function') {
+        if (file.isDirectory()) {
+          scan(fullPath);
           continue;
         }
 
-        const commands = Array.isArray(command)
-          ? command
-          : [command];
+        if (!file.name.endsWith('.js')) continue;
 
-        for (const name of commands) {
-          plugins.set(String(name).toLowerCase(), plugin.default);
+        try {
+          delete require.cache[require.resolve(fullPath)];
+
+          const handler = require(fullPath);
+
+          if (typeof handler !== 'function') continue;
+
+          const commands = Array.isArray(handler.command)
+            ? handler.command
+            : [handler.command];
+
+          for (const command of commands) {
+            if (!command) continue;
+
+            plugins.set(
+              String(command).toLowerCase(),
+              handler
+            );
+          }
+        } catch (error) {
+          console.error(
+            `Error cargando ${file.name}:`,
+            error
+          );
         }
-
-      } catch (error) {
-        console.error(
-          `Error cargando plugin ${file.name}:`,
-          error
-        );
       }
     }
+
+    scan(pluginsPath);
+
+    console.log(`Plugins cargados: ${plugins.size}`);
+  } finally {
+    loading = false;
   }
-
-  await scan(pluginsPath);
-
-  pluginsLoaded = true;
-
-  console.log(`Plugins cargados: ${plugins.size}`);
 }
 
-// Resolver JID usando la información disponible
-async function resolveJid(message, conn) {
-  const key = message.key || {};
-
-  const remoteJid = key.remoteJid || '';
-  const participant = key.participant || '';
-
-  if (!remoteJid.includes('@lid') &&
-      !participant.includes('@lid')) {
-    return {
-      chat: remoteJid,
-      sender: participant || remoteJid
-    };
-  }
-
-  let sender = participant || remoteJid;
-
-  try {
-    const lid = sender.includes('@lid')
-      ? sender
-      : remoteJid;
-
-    const mapping = await conn.signalRepository?.lidMapping?.getPNForLID?.(
-      lid
-    );
-
-    if (mapping) {
-      sender = mapping;
-    }
-  } catch (error) {
-    console.error('Error resolviendo LID:', error.message);
-  }
-
-  return {
-    chat: remoteJid,
-    sender
-  };
+export async function reloadPlugins() {
+  await loadPlugins();
 }
 
-// Handler principal
-export default async function handler(
-  message,
-  conn,
-  botConfig = {}
-) {
-  if (!message?.message || !conn) return;
+export default async function handler(msg, conn, botConfig = {}) {
+  if (!msg?.message || !conn) return;
 
   await loadPlugins();
 
-  const { tipo, owner } = botConfig;
+  const chatId = msg.key.remoteJid;
+  const isGroup = chatId?.endsWith('@g.us');
 
-  const { chat, sender } = await resolveJid(
-    message,
-    conn
-  );
+  const senderId =
+    msg.key.participant ||
+    msg.key.remoteJid;
 
-  const messageType = Object.keys(message.message)[0];
+  const senderNum = senderId
+    ?.split('@')[0]
+    .split(':')[0]
+    .replace(/\D/g, '');
 
   const body =
-    message.message.conversation ||
-    message.message.extendedTextMessage?.text ||
-    message.message.imageMessage?.caption ||
-    message.message.videoMessage?.caption ||
-    message.message.documentMessage?.caption ||
+    msg.message.conversation ||
+    msg.message.extendedTextMessage?.text ||
+    msg.message.imageMessage?.caption ||
+    msg.message.videoMessage?.caption ||
     '';
 
   if (!body) return;
@@ -152,45 +114,34 @@ export default async function handler(
 
   if (!command) return;
 
-  const text = args.join(' ');
-
-  const isOwner = (global.owners || []).some(
-    ([number]) => String(number) === sender.split('@')[0]
-  );
-
   const plugin = plugins.get(command);
 
-  if (!plugin) {
-    return;
-  }
+  if (!plugin) return;
+
+  const isOwner = (global.owners || []).some(
+    ([id]) => String(id) === senderNum
+  );
 
   const context = {
     conn,
-    message,
-    chat,
-    sender,
-    owner,
-    tipo,
-    command,
     args,
-    text,
+    command,
+    text: args.join(' '),
     isOwner,
-    prefix,
-    messageType
+    isGroup,
+    chat: chatId,
+    sender: senderId,
+    owner: botConfig.owner,
+    tipo: botConfig.tipo
   };
 
   try {
-    await plugin(message, context);
+    await plugin(msg, context);
   } catch (error) {
-    console.error(
-      `Error ejecutando .${command}:`,
-      error
-    );
+    console.error(`Error en comando ${command}:`, error);
 
-    await conn.sendMessage(chat, {
-      text: '《✿》 Ocurrió un error ejecutando este comando.'
-    }, {
-      quoted: message
-    });
+    await conn.sendMessage(chatId, {
+      text: '《✿》 Ocurrió un error ejecutando el comando.'
+    }, { quoted: msg });
   }
 }
