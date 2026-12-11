@@ -23,75 +23,55 @@ async function loadPlugins() {
       fs.mkdirSync(pluginsPath, { recursive: true });
     }
 
-    function scan(directory) {
-      const files = fs.readdirSync(directory, {
-        withFileTypes: true
-      });
-
-      for (const file of files) {
-        const fullPath = path.join(directory, file.name);
+    function scan(dir) {
+      for (const file of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, file.name);
 
         if (file.isDirectory()) {
-          scan(fullPath);
+          scan(full);
           continue;
         }
 
         if (!file.name.endsWith('.js')) continue;
 
         try {
-          delete require.cache[require.resolve(fullPath)];
+          delete require.cache[require.resolve(full)];
 
-          const handler = require(fullPath);
+          const plugin = require(full);
 
-          if (typeof handler !== 'function') continue;
+          if (typeof plugin !== 'function') continue;
 
-          const commands = Array.isArray(handler.command)
-            ? handler.command
-            : [handler.command];
+          const commands = Array.isArray(plugin.command)
+            ? plugin.command
+            : [plugin.command];
 
           for (const command of commands) {
-            if (!command) continue;
-
-            plugins.set(
-              String(command).toLowerCase(),
-              handler
-            );
+            if (command) {
+              plugins.set(String(command).toLowerCase(), plugin);
+            }
           }
         } catch (error) {
-          console.error(
-            `Error cargando ${file.name}:`,
-            error
-          );
+          console.error('Error cargando plugin:', full, error);
         }
       }
     }
 
     scan(pluginsPath);
-
-    console.log(`Plugins cargados: ${plugins.size}`);
   } finally {
     loading = false;
   }
 }
 
-export async function reloadPlugins() {
-  await loadPlugins();
-}
-
 export default async function handler(msg, conn, botConfig = {}) {
-  if (!msg?.message || !conn) return;
+  if (!msg?.message) return;
 
   await loadPlugins();
 
-  const chatId = msg.key.remoteJid;
-  const isGroup = chatId?.endsWith('@g.us');
+  const chat = msg.key.remoteJid;
+  const sender = msg.key.participant || chat;
 
-  const senderId =
-    msg.key.participant ||
-    msg.key.remoteJid;
-
-  const senderNum = senderId
-    ?.split('@')[0]
+  const senderNumber = sender
+    .split('@')[0]
     .split(':')[0]
     .replace(/\D/g, '');
 
@@ -102,45 +82,36 @@ export default async function handler(msg, conn, botConfig = {}) {
     msg.message.videoMessage?.caption ||
     '';
 
-  if (!body) return;
+  if (!body.startsWith(global.prefix)) return;
 
-  const prefix = global.prefix || '.';
-
-  if (!body.startsWith(prefix)) return;
-
-  const args = body.slice(prefix.length).trim().split(/\s+/);
-
+  const args = body.slice(global.prefix.length).trim().split(/\s+/);
   const command = (args.shift() || '').toLowerCase();
 
   if (!command) return;
 
   const plugin = plugins.get(command);
-
   if (!plugin) return;
 
-  const isOwner = (global.owners || []).some(
-    ([id]) => String(id) === senderNum
+  const isOwner = global.owners.some(
+    ([id]) => String(id) === senderNumber
   );
 
-  const context = {
-    conn,
-    args,
-    command,
-    text: args.join(' '),
-    isOwner,
-    isGroup,
-    chat: chatId,
-    sender: senderId,
-    owner: botConfig.owner,
-    tipo: botConfig.tipo
-  };
-
   try {
-    await plugin(msg, context);
+    await plugin(msg, {
+      conn,
+      args,
+      command,
+      isOwner,
+      isGroup: chat.endsWith('@g.us'),
+      chat,
+      sender,
+      owner: botConfig.owner,
+      tipo: botConfig.tipo
+    });
   } catch (error) {
-    console.error(`Error en comando ${command}:`, error);
+    console.error(`Error en .${command}:`, error);
 
-    await conn.sendMessage(chatId, {
+    await conn.sendMessage(chat, {
       text: '《✿》 Ocurrió un error ejecutando el comando.'
     }, { quoted: msg });
   }
